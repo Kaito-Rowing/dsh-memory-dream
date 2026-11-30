@@ -136,6 +136,31 @@ memory_dream を実行してください。材料を読み、新しい事実を�
 
 毎晩が妥当な既定値です。Anthropic も「適切な頻度は未解決の問題」と書いています。夢が何も見つけなくなったら、頻度を下げてください。
 
+定期実行では `date` を省略すると、ノートと同じく DSH プロセスのローカル日付で記録されます。過去の日付を指定して検証するときは `date` を渡してください。
+
+スケジュールと同じプロファイル・モデルで手動実行し、`record` を渡した
+`memory_dream` の結果が `record_written: true` になることを確認してください。
+[テレメトリを有効にした場合](#ローカル開発用テレメトリ)は、その実行で新しい
+`dream.record` が出たことでも確認できます。headless 実行はモデル提供元の認証に
+失敗しても終了コードが 0 になる場合があります。記録がなければ、実行ログと対象
+プロファイルのモデル設定を確認してください。
+
+Linux のタイマーで headless スクリプトを起動する場合は、メモリストアごとに
+レビュー全体をロックします。次の例をスクリプトの先頭付近に入れ、同じスクリプト
+から手動実行する場合も同じロックのパスを使います。
+
+```sh
+exec 9>"${DSH_HOME:-$HOME/.dsh}/.dream.lock" || exit 1
+flock -n -E 75 9 || {
+  status=$?
+  if [ "$status" -eq 75 ]; then
+    echo 'dream skipped: another review is running'
+    exit 0
+  fi
+  exit "$status"
+}
+```
+
 ## ローカル開発用テレメトリ
 
 記憶システムのデバッグでは、ツールの戻り値では分からないことを知りたくなります。dream は本当にトランスクリプトを読んだのか、それともフォールバックしたのか。上限で弾かれたのか、書き込みが失敗したのか。あの訂正は本物か、モデルの幻覚か。
@@ -147,7 +172,7 @@ memory_dream を実行してください。材料を読み、新しい事実を�
   name: dsh-memory-dream
   config:
     log: true
-    logDir: /home/you/.dsh-memory-dream-logs   # 任意。これが既定の場所
+    # logDir: /absolute/path/to/dream-logs   # 任意。既定はメモリルートと同じ親ディレクトリ配下
     logDebug: false                            # 追加フィールド。本文は記録しない
     logMaxBytes: 8388608                       # 8 MiB でローテーション
     logMaxFiles: 5                             # ローテーション後の保持数
@@ -179,10 +204,11 @@ memory_dream を実行してください。材料を読み、新しい事実を�
 `scripts/log-report.mjs` で読めます。
 
 ```bash
-node scripts/log-report.mjs ~/.dsh-memory-dream-logs            # タイムライン
-node scripts/log-report.mjs ~/.dsh-memory-dream-logs --runs     # 実行一覧
-node scripts/log-report.mjs ~/.dsh-memory-dream-logs --slow     # 遅い処理
-node scripts/log-report.mjs ~/.dsh-memory-dream-logs --run run_x --json
+dream_log_dir="${DSH_HOME:-$HOME/.dsh}/.dsh-memory-dream-logs"
+node scripts/log-report.mjs "$dream_log_dir"                  # タイムライン
+node scripts/log-report.mjs "$dream_log_dir" --runs           # 実行一覧
+node scripts/log-report.mjs "$dream_log_dir" --slow           # 遅い処理
+node scripts/log-report.mjs "$dream_log_dir" --run run_x --json
 ```
 
 ### 記録するもの
@@ -241,8 +267,8 @@ node scripts/migrate-session.mjs \
 
 - **原子的な置換。** `MEMORY.md`、wiki ページ、夢の記録、指針は、同じディレクトリの一時ファイルに書いてから rename します。書き込み途中のクラッシュで既存ファイルが切り詰められることはありません。
 - **追記の直列化。** ノートは置換ではなく追記なので、その意味では原子的ではありません。ただし追記も同じロックを取ります。2 つの追記が同じファイルで競合すると、バイトが混ざりうるからです。
-- **ルートごとに 1 ライター。** プロセス内ミューテックスで厳密に直列化します。ロックファイルでプロセス間を調整し、30 秒より古いロックは永久にブロックするのではなく破棄します。
-- **ロック失敗は報告される（無音にしない）。** ロックファイルが 5 秒以内に取れない場合、書き込みはそのまま進みます。プロセス内ミューテックスが通常のケースを既にカバーしており、古いロックがあるという理由で記憶の保存を拒否するのは、存在するかどうか分からない競合から守るためにデータを失うことになるからです。劣化は記録され、`memory_status` に表示されます。
+- **ルートごとに 1 ライター。** プロセス内ミューテックスとプロセス間のロックファイルで書き込みを直列化します。同じホストで所有プロセスが終了したロックは直ちに解除します。所有情報を読めないロックは 30 秒経過後に解除できます。別ホストの所有者が記録されたロックは、経過時間に関わらず保持します。
+- **書き込みにはプロセス間ロックが必要です。** 既定では最長 5 秒待ちます。取得できなければ書き込みを中止し、再試行できるエラーを返します。失敗は `memory_status` で確認できます。
 
   ```
   lock        ok — every write held the cross-process lock
@@ -266,6 +292,7 @@ node scripts/migrate-session.mjs \
 
 - **注入には `dsh-system-prompt` が要る。** それを持たない構成（headless）では、ツールは使えますが自動の文脈注入はありません。`memory_status` がそう報告します。
 - **トランスクリプトの読み取りはファイルシステム直。** `ctx.sessionQuery` を経由せず JSONL の世代を直接読みます。将来フォーマットが変われば、対応する更新が要ります。読み取り側は保守的で、読めないフレームは飛ばし、書き込みは一切しません。
+- **トランスクリプトには文字数上限があります。** 更新の新しいセッションから確認します。残りの文字数に収まらないセッションでは、直近の発言を発言単位で残し、会話順に並べます。最後の発言だけで上限を超える場合は、その末尾を抜粋します。
 - **スキャナはヒューリスティック。** 上記のとおりです。
 - **`transcriptsSameWorkspace` はエンコードされたディレクトリ名で照合します。** エンコード方式が変わると一致しなくなる可能性があります。その場合でも他のワークスペースへ検索範囲を広げず、該当セッションがないことをdreamの材料に明記します。
 - **プロセス間ロックは勧告的。** OS のアドバイザリロックではなく、ロックファイルです。このプラグインを使う 2 つのプロセスを調整しますが、無関係なプログラムが同じファイルに書くのを止めることはできません。
