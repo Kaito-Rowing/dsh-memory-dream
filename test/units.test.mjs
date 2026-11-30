@@ -1,6 +1,6 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
-import { mkdtemp, rm, readFile, writeFile, mkdir } from 'node:fs/promises'
+import { mkdtemp, rm, readFile, writeFile, mkdir, utimes } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
@@ -443,7 +443,10 @@ test('readRecentSessions truncation stays within maxChars', { skip: !ZSTD }, asy
     const events = [
       {
         type: 'user/message',
-        data: { source: { kind: 'user' }, content: [{ type: 'text', text: 'x'.repeat(2000) }] },
+        data: {
+          source: { kind: 'user' },
+          content: [{ type: 'text', text: 'x'.repeat(2000) + ' final correction' }],
+        },
       },
     ]
     const body = events.map((e) => JSON.stringify(e)).join('\n') + '\n'
@@ -453,8 +456,44 @@ test('readRecentSessions truncation stays within maxChars', { skip: !ZSTD }, asy
     assert.equal(r.truncated, true)
     const total = r.sessions.reduce((n, s) => n + s.text.length, 0)
     assert.ok(total <= 100, `returned ${total} chars against a 100 char budget`)
-    assert.match(r.sessions[0].text, /truncated/)
+    assert.match(r.sessions[0].text, /^\[\.\.\.earlier transcript truncated\]\nUser: .* final correction$/)
+    const small = await readRecentSessions({ home, since: '2000-01-01', maxChars: 10 })
+    assert.equal(small.truncated, true)
+    assert.equal(small.sessions[0].text, 'correction')
   } finally {
     await rm(home, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 }).catch(() => {})
   }
+})
+
+test('readRecentSessions keeps recent whole turns and uses spare budget for another session', { skip: !ZSTD }, async (t) => {
+  const { readRecentSessions } = await import('../lib/transcripts.js')
+  const home = await mkdtemp(join(tmpdir(), 'memdream-recent-turns-'))
+  t.after(() => rm(home, { recursive: true, force: true }))
+
+  for (const [id, modified, turns] of [
+    ['newer', '2026-11-12', [
+      ['user', 'Outdated details ' + 'x'.repeat(2000)],
+      ['user', 'Correction: use the new address.'],
+      ['assistant', 'Updated.'],
+    ]],
+    ['older', '2026-11-11', [['user', 'Another detail.']]],
+  ]) {
+    const dir = join(home, 'sessions', '--w--', id)
+    await mkdir(dir, { recursive: true })
+    const file = join(dir, 'session.v4.jsonl')
+    const events = turns.map(([role, text]) => JSON.stringify({
+      type: `${role}/message`,
+      data: { content: [{ type: 'text', text }] },
+    }))
+    await writeFile(file, events.join('\n') + '\n')
+    await utimes(file, new Date(modified), new Date(modified))
+  }
+
+  const result = await readRecentSessions({ home, since: '2026-11-01', maxChars: 130 })
+  assert.equal(result.truncated, true)
+  assert.deepEqual(result.sessions.map((s) => s.sessionId), ['newer', 'older'])
+  assert.match(result.sessions[0].text, /\nUser: Correction: use the new address\.\n\nAssistant: Updated\.$/)
+  assert.doesNotMatch(result.sessions[0].text, /Outdated details/)
+  assert.equal(result.sessions[1].text, 'User: Another detail.')
+  assert.ok(result.sessions.reduce((n, s) => n + s.chars, 0) <= 130)
 })

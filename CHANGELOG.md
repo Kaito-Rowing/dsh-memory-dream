@@ -4,6 +4,11 @@ Notable changes to dsh-memory-dream. Versions refer to the source package; publi
 
 ## [Unreleased]
 
+### Dream review
+
+- When a conversation exceeds the transcript budget, retain its latest complete turns and use any remaining budget for other sessions.
+- Document how to verify that a scheduled review wrote its record and how write-lock failures are handled.
+
 ### Documentation and release readiness
 
 - Prepared npm package metadata, a maintainer publishing guide, a manual OIDC workflow for future npm releases, and DSH community announcement drafts.

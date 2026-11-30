@@ -136,6 +136,32 @@ move. Run memory_audit and investigate anything it blocks.
 
 Nightly is a reasonable default. Anthropic notes that the right cadence is still an open question — if the dream keeps finding nothing, run it less often.
 
+Omit the `date` argument for scheduled reviews so dream records and notes use
+the local date of the DSH process. Set a date explicitly for a backdated review.
+
+Check the same profile and model used by the schedule with one manual run.
+A scheduled review is complete when the `memory_dream` call with `record`
+returns `record_written: true`. With [telemetry enabled](#local-development-telemetry),
+look for a new `dream.record` from that invocation. Some headless runs can exit
+with status 0 even after a provider authentication error. If the record is
+missing, check the runner log and the model provider settings for that profile.
+
+For a Linux timer that launches a headless script, guard the entire review
+with one lock per shared memory store. Put this near the start of the script
+and use the same lock path for manual runs through that script:
+
+```sh
+exec 9>"${DSH_HOME:-$HOME/.dsh}/.dream.lock" || exit 1
+flock -n -E 75 9 || {
+  status=$?
+  if [ "$status" -eq 75 ]; then
+    echo 'dream skipped: another review is running'
+    exit 0
+  fi
+  exit "$status"
+}
+```
+
 ## Local development telemetry
 
 Debugging a memory system means answering questions the tool results do not:
@@ -152,7 +178,7 @@ back into the model.
   name: dsh-memory-dream
   config:
     log: true
-    logDir: /home/you/.dsh-memory-dream-logs   # optional; this is the default location
+    # logDir: /absolute/path/to/dream-logs   # optional; default is beside the memory root
     logDebug: false                            # extra fields, still no text
     logMaxBytes: 8388608                       # rotate after 8 MiB
     logMaxFiles: 5                             # keep 5 rotated event files
@@ -188,10 +214,11 @@ it. A run reads like this:
 `scripts/log-report.mjs` reads the log:
 
 ```bash
-node scripts/log-report.mjs ~/.dsh-memory-dream-logs            # timeline
-node scripts/log-report.mjs ~/.dsh-memory-dream-logs --runs     # run index
-node scripts/log-report.mjs ~/.dsh-memory-dream-logs --slow     # slowest operations
-node scripts/log-report.mjs ~/.dsh-memory-dream-logs --run run_x --json
+dream_log_dir="${DSH_HOME:-$HOME/.dsh}/.dsh-memory-dream-logs"
+node scripts/log-report.mjs "$dream_log_dir"                  # timeline
+node scripts/log-report.mjs "$dream_log_dir" --runs           # run index
+node scripts/log-report.mjs "$dream_log_dir" --slow           # slowest operations
+node scripts/log-report.mjs "$dream_log_dir" --run run_x --json
 ```
 
 ### What is recorded
@@ -206,7 +233,7 @@ Counts, durations, ids, outcomes and pattern names. Specifically:
   was an append
 - `audit` — per-layer finding counts, severities, and which patterns fired
 - `inject.render` — size and entry count of the injected context
-- `lock.degraded` — a write that proceeded without the cross-process lock
+- `lock.degraded` — a write rejected because the cross-process lock could not be acquired
 - `wiki.read` / `wiki.write` / `note.append` — topic, size, blocked flag
 
 ### What is never recorded
@@ -277,8 +304,8 @@ target workspace's `sessionIds` in `~/.dsh/storages/workspace.json`.
 
 - **Atomic replacement.** `MEMORY.md`, wiki pages, dream records and the synthesis are written to a temp file in the same directory and renamed into place, so a crash mid-write cannot truncate an existing file.
 - **Serialized appends.** Notes are appended rather than replaced, so they are not atomic in that sense — but the append holds the same lock, because two appends racing on one file can interleave their bytes.
-- **One writer per root.** An in-process mutex serializes writes exactly. A lock file coordinates across processes; a lock older than 30 seconds is broken rather than blocking forever.
-- **Lock failure is reported, not silent.** If the lock file cannot be acquired within 5 seconds, the write still proceeds — the in-process mutex already covers the common case, and refusing to save a memory because a stale lock exists would lose data to protect against a race that may not exist. The degradation is recorded and shown by `memory_status`:
+- **One writer per root.** An in-process mutex and a cross-process lock file serialize writes. A lock whose local owner has exited is removed immediately. An unreadable lock can be removed after 30 seconds. A lock with a recorded owner on another host is kept regardless of age.
+- **A write requires the cross-process lock.** The default wait is up to five seconds. If the lock cannot be acquired, the operation returns a retryable error without writing. `memory_status` reports the failure:
 
   ```
   lock        ok — every write held the cross-process lock
@@ -302,6 +329,7 @@ target workspace's `sessionIds` in `~/.dsh/storages/workspace.json`.
 
 - **Injection needs `dsh-system-prompt`.** Compositions without it (headless) get the tools but no automatic context. `memory_status` says so.
 - **Transcript reading is filesystem-level.** It reads the JSONL generations directly rather than going through `ctx.sessionQuery`, so a future format change would need a matching update. The reader is conservative — it skips unreadable frames and never writes.
+- **Transcript evidence has a size budget.** Sessions are considered by most recent update. Within a session that exceeds the remaining budget, the reader keeps the latest complete turns in conversation order. If the newest turn alone exceeds the budget, it keeps an excerpt from its end.
 - **The scanner is heuristic.** See above.
 - **`transcriptsSameWorkspace` matches the encoded directory name.** If the encoding scheme changes, the filter can match nothing. The reader now preserves the workspace boundary and reports that no matching transcript evidence was available rather than reading conversations from other projects.
 - **The cross-process lock is advisory.** It is a lock file, not an OS advisory lock. It coordinates two processes that both use this plugin; it cannot stop an unrelated program from writing to the same files.
